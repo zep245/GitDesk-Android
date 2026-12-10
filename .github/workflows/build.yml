@@ -1,1 +1,64 @@
 
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Prepare signing key
+        run: base64 -d app/gitdesk.keystore.b64 > app/gitdesk.keystore
+
+      - name: Build APK
+        run: gradle assembleDebug --stacktrace --no-daemon 2>&1 | tee build.log
+
+      - name: Rename APK
+        run: cp app/build/outputs/apk/debug/app-debug.apk GitDesk.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GitDesk-apk
+          path: GitDesk.apk
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "build-${{ github.run_number }}" GitDesk.apk \
+            --title "GitDesk build ${{ github.run_number }}" \
+            --notes "Download GitDesk.apk on your Android phone and install it." \
+            --latest
+
+      - name: Save build log on failure
+        if: failure()
+        run: |
+          mkdir -p /tmp/logs
+          if [ -f build.log ]; then
+            grep -nE "^e: |error:|FAILURE|What went wrong|Caused by" build.log | head -200 > /tmp/logs/errors.txt || true
+            tail -c 60000 build.log > /tmp/logs/build-tail.log
+          else
+            echo "no build.log" > /tmp/logs/errors.txt
+          fi
+          cd /tmp/logs
+          git init -q -b build-logs
+          git add .
+          git -c user.name=github-actions -c user.email=actions@users.noreply.github.com commit -qm "Build log for run ${{ github.run_number }}"
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" build-logs
