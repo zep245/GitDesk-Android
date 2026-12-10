@@ -1,0 +1,7 @@
+41:e: file:///home/runner/work/GitDesk-Android/GitDesk-Android/app/src/main/java/com/zep245/gitdesk/MainActivity.kt:443:59 No value passed for parameter 'p'.
+42:e: file:///home/runner/work/GitDesk-Android/GitDesk-Android/app/src/main/java/com/zep245/gitdesk/MainActivity.kt:615:90 Argument type mismatch: actual type is 'com.zep245.gitdesk.Prefs', but 'kotlin.String' was expected.
+43:e: file:///home/runner/work/GitDesk-Android/GitDesk-Android/app/src/main/java/com/zep245/gitdesk/MainActivity.kt:615:90 No value passed for parameter 'p'.
+46:FAILURE: Build failed with an exception.
+48:* What went wrong:
+91:Caused by: org.gradle.workers.internal.DefaultWorkerExecutor$WorkExecutionException: A failure occurred while executing org.jetbrains.kotlin.compilerRunner.GradleCompilerRunnerWithWorkers$GradleKotlinCompilerWorkAction
+215:Caused by: org.jetbrains.kotlin.gradle.tasks.CompilationErrorException: Compilation error. See log for more details
