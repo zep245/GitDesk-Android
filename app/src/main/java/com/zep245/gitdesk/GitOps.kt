@@ -1,15 +1,29 @@
 package com.zep245.gitdesk
 
 import android.os.Environment
+import org.eclipse.jgit.api.CreateBranchCommand
 import org.eclipse.jgit.api.Git
+import org.eclipse.jgit.api.ListBranchCommand
 import org.eclipse.jgit.api.MergeResult
+import org.eclipse.jgit.api.ResetCommand
 import org.eclipse.jgit.api.errors.CheckoutConflictException
 import org.eclipse.jgit.api.errors.StashApplyFailureException
+import org.eclipse.jgit.diff.DiffFormatter
+import org.eclipse.jgit.lib.AnyObjectId
 import org.eclipse.jgit.lib.BranchTrackingStatus
 import org.eclipse.jgit.lib.ProgressMonitor
+import org.eclipse.jgit.lib.Repository
+import org.eclipse.jgit.lib.RepositoryState
 import org.eclipse.jgit.revwalk.RevCommit
+import org.eclipse.jgit.revwalk.RevWalk
 import org.eclipse.jgit.transport.RemoteRefUpdate
 import org.eclipse.jgit.transport.UsernamePasswordCredentialsProvider
+import org.eclipse.jgit.treewalk.AbstractTreeIterator
+import org.eclipse.jgit.treewalk.CanonicalTreeParser
+import org.eclipse.jgit.treewalk.EmptyTreeIterator
+import org.eclipse.jgit.treewalk.FileTreeIterator
+import org.eclipse.jgit.treewalk.filter.PathFilter
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 
@@ -23,12 +37,63 @@ data class RepoInfo(
 )
 
 data class CommitInfo(
+    val fullId: String,
     val id: String,
     val summary: String,
     val body: String,
     val author: String,
     val time: Long, // milliseconds
 )
+
+/** One line of a diff. kind: '+' added, '-' removed, ' ' same, '@' hunk header, 'f' file name, '!' note */
+data class DiffLine(val kind: Char, val text: String)
+
+data class BranchInfo(val name: String, val isRemote: Boolean, val isCurrent: Boolean)
+
+private const val MAX_DIFF_LINES = 4000
+
+/** Turns "git diff" text into lines we can colour. */
+private fun parseDiff(raw: String): List<DiffLine> {
+    val out = mutableListOf<DiffLine>()
+    var inHeader = false
+    for (line in raw.lineSequence()) {
+        if (out.size >= MAX_DIFF_LINES) {
+            out += DiffLine('!', "… the diff is very long, the rest is hidden")
+            break
+        }
+        when {
+            line.startsWith("diff --git ") -> {
+                inHeader = true
+                out += DiffLine('f', line.substringAfter(" b/", line.removePrefix("diff --git ")))
+            }
+            line.startsWith("@@") -> {
+                inHeader = false
+                out += DiffLine('@', line)
+            }
+            line.startsWith("Binary files") -> out += DiffLine('!', "Binary file: changes can't be shown")
+            inHeader -> {}
+            line.startsWith("\\ No newline") -> {}
+            line.startsWith("+") -> out += DiffLine('+', line.substring(1))
+            line.startsWith("-") -> out += DiffLine('-', line.substring(1))
+            line.startsWith(" ") -> out += DiffLine(' ', line.substring(1))
+            line.isEmpty() -> {}
+            else -> out += DiffLine(' ', line)
+        }
+    }
+    return out
+}
+
+private fun toInfo(c: RevCommit): CommitInfo {
+    val full = c.fullMessage.trim()
+    return CommitInfo(
+        fullId = c.name,
+        id = c.name.take(7),
+        summary = c.shortMessage,
+        body = full.substringAfter("\n", "").trim(),
+        author = c.authorIdent.name,
+        time = c.commitTime * 1000L,
+    )
+}
 
 /** Turns JGit progress into short text like "Receiving objects 42%". */
 class UiProgress(private val onText: (String) -> Unit) : ProgressMonitor {
@@ -136,15 +201,139 @@ object GitOps {
 
     fun history(dir: File, max: Int = 100): List<CommitInfo> = Git.open(dir).use { git ->
         if (git.repository.resolve("HEAD") == null) return@use emptyList()
-        git.log().setMaxCount(max).call().map { c: RevCommit ->
-            val full = c.fullMessage.trim()
-            CommitInfo(
-                id = c.name.take(7),
-                summary = c.shortMessage,
-                body = full.substringAfter("\n", "").trim(),
-                author = c.authorIdent.name,
-                time = c.commitTime * 1000L,
-            )
+        git.log().setMaxCount(max).call().map { toInfo(it) }
+    }
+
+    fun commitInfo(dir: File, fullId: String): CommitInfo = Git.open(dir).use { git ->
+        RevWalk(git.repository).use { rw -> toInfo(rw.parseCommit(git.repository.resolve(fullId))) }
+    }
+
+    fun currentBranch(dir: File): String = Git.open(dir).use { it.repository.branch ?: "" }
+
+    fun originUrl(dir: File): String? = Git.open(dir).use {
+        it.repository.config.getString("remote", "origin", "url")
+    }
+
+    // ------------------------------------------------------------ diff
+
+    /** What changed in one file, compared with the last commit. */
+    fun diffWorking(dir: File, path: String): List<DiffLine> = Git.open(dir).use { git ->
+        val repo = git.repository
+        val out = ByteArrayOutputStream()
+        repo.newObjectReader().use { reader ->
+            val head = repo.resolve("HEAD^{tree}")
+            val oldSide: AbstractTreeIterator =
+                if (head != null) CanonicalTreeParser().also { it.reset(reader, head) } else EmptyTreeIterator()
+            DiffFormatter(out).use { f ->
+                f.setRepository(repo)
+                f.setPathFilter(PathFilter.create(path))
+                f.format(oldSide, FileTreeIterator(repo))
+            }
+        }
+        val lines = parseDiff(out.toString("UTF-8"))
+        lines.ifEmpty { listOf(DiffLine('!', "No text changes to show.")) }
+    }
+
+    /** What one commit changed, compared with its parent. */
+    fun commitDiff(dir: File, fullId: String): List<DiffLine> = Git.open(dir).use { git ->
+        val repo = git.repository
+        RevWalk(repo).use { rw ->
+            val c = rw.parseCommit(repo.resolve(fullId))
+            val parentTree: AnyObjectId? = if (c.parentCount > 0) rw.parseCommit(c.getParent(0)).tree else null
+            val out = ByteArrayOutputStream()
+            DiffFormatter(out).use { f ->
+                f.setRepository(repo)
+                f.format(parentTree, c.tree as AnyObjectId)
+            }
+            parseDiff(out.toString("UTF-8")).ifEmpty { listOf(DiffLine('!', "This commit has no file changes.")) }
+        }
+    }
+
+    // ------------------------------------------------------------ branches
+
+    fun branches(dir: File): List<BranchInfo> = Git.open(dir).use { git ->
+        val current = git.repository.branch
+        val local = git.branchList().call().map { Repository.shortenRefName(it.name) }
+        val remote = git.branchList().setListMode(ListBranchCommand.ListMode.REMOTE).call()
+            .map { Repository.shortenRefName(it.name) }
+            .filter { it.startsWith("origin/") && it != "origin/HEAD" && it.removePrefix("origin/") !in local }
+        local.sorted().map { BranchInfo(it, false, it == current) } +
+            remote.sorted().map { BranchInfo(it, true, false) }
+    }
+
+    fun switchBranch(dir: File, b: BranchInfo) {
+        Git.open(dir).use { git ->
+            try {
+                if (b.isRemote) {
+                    git.checkout()
+                        .setCreateBranch(true)
+                        .setName(b.name.removePrefix("origin/"))
+                        .setUpstreamMode(CreateBranchCommand.SetupUpstreamMode.TRACK)
+                        .setStartPoint(b.name)
+                        .call()
+                } else {
+                    git.checkout().setName(b.name).call()
+                }
+            } catch (e: CheckoutConflictException) {
+                throw IOException(
+                    "Can't switch: you have changes in ${e.conflictingPaths.joinToString()}. Commit or discard them first."
+                )
+            }
+        }
+    }
+
+    fun createBranch(dir: File, name: String) {
+        if (!Repository.isValidRefName("refs/heads/$name")) {
+            throw IOException("\"$name\" is not a valid branch name. Use letters, numbers, - and /.")
+        }
+        Git.open(dir).use { it.checkout().setCreateBranch(true).setName(name).call() }
+    }
+
+    fun deleteBranch(dir: File, name: String) {
+        Git.open(dir).use { it.branchDelete().setBranchNames(name).setForce(true).call() }
+    }
+
+    /** Merges branch [from] into the current branch. */
+    fun mergeInto(dir: File, from: String, p: Prefs): String = Git.open(dir).use { git ->
+        prepare(git, p)
+        val repo = git.repository
+        val ref = repo.findRef(from) ?: throw IOException("Branch $from not found.")
+        val current = repo.branch
+        val r = git.merge()
+            .include(ref)
+            .setCommit(true)
+            .setMessage("Merge branch '$from' into $current")
+            .call()
+        when (r.mergeStatus) {
+            MergeResult.MergeStatus.ALREADY_UP_TO_DATE -> "$current already has everything from $from"
+            MergeResult.MergeStatus.FAST_FORWARD,
+            MergeResult.MergeStatus.FAST_FORWARD_SQUASHED,
+            MergeResult.MergeStatus.MERGED,
+            MergeResult.MergeStatus.MERGED_SQUASHED ->
+                "Merged $from into $current. Tap Push origin to send it to GitHub."
+            MergeResult.MergeStatus.CONFLICTING ->
+                "Merged with conflicts in: ${r.conflicts?.keys?.joinToString() ?: ""}. " +
+                    "Fix those files (remove the <<<<<<< ======= >>>>>>> marks), then commit."
+            MergeResult.MergeStatus.FAILED ->
+                throw IOException(
+                    "Merge stopped because of your changes in: ${r.failingPaths?.keys?.joinToString() ?: ""}. " +
+                        "Commit or discard them first."
+                )
+            else -> "Merge result: ${r.mergeStatus}"
+        }
+    }
+
+    /** Like "Undo" in GitHub Desktop: removes the last commit but keeps its changes. Returns summary + description. */
+    fun undoLastCommit(dir: File): Pair<String, String> = Git.open(dir).use { git ->
+        val repo = git.repository
+        RevWalk(repo).use { rw ->
+            val headId = repo.resolve("HEAD") ?: throw IOException("No commits yet.")
+            val head = rw.parseCommit(headId)
+            if (head.parentCount == 0) throw IOException("This is the first commit, so it can't be undone here.")
+            if (head.parentCount > 1) throw IOException("The last commit is a merge, so it can't be undone here.")
+            git.reset().setMode(ResetCommand.ResetType.SOFT).setRef("HEAD~1").call()
+            val info = toInfo(head)
+            info.summary to info.body
         }
     }
 
@@ -153,7 +342,10 @@ object GitOps {
         Git.open(dir).use { git ->
             prepare(git, p)
             // Start from a clean index so only the chosen files go in.
-            if (git.repository.resolve("HEAD") != null) git.reset().call()
+            // (Not while finishing a merge: that would forget the merge.)
+            val state = git.repository.repositoryState
+            val merging = state == RepositoryState.MERGING || state == RepositoryState.MERGING_RESOLVED
+            if (git.repository.resolve("HEAD") != null && !merging) git.reset().call()
             for (path in paths) {
                 if (File(dir, path).exists()) {
                     git.add().addFilepattern(path).call()
