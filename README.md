@@ -2,13 +2,15 @@
 
 A small GitHub Desktop–style app for Android phones.
 
-Version 1 can:
+GitDesk can:
 
-- Sign in with the GitHub login page (OAuth device flow)
+- Sign in with a GitHub token, or with the GitHub login page
 - Clone your repositories (pick from a list or paste a URL)
 - Show changed files with checkboxes
-- Commit the files you choose
-- Fetch, Pull and Push
+- Commit the files you choose, with a summary and a description
+- Discard changes to a file
+- See the commit history
+- Fetch, Pull and Push (Pull keeps your uncommitted changes safe)
 
 Repositories are saved in the `GitDesk` folder on your phone (for example
 `/storage/emulated/0/GitDesk`), so you can edit the files with any editor app.
@@ -19,14 +21,15 @@ Every push to `main` builds the APK with GitHub Actions.
 Open **Releases**, download `GitDesk.apk`, and install it.
 New builds install over the old one.
 
-## First-time sign-in setup
+## Sign in
 
-1. On GitHub: **Settings → Developer settings → OAuth Apps → New OAuth App**.
-2. Name: `GitDesk`. Homepage URL and Callback URL: `https://github.com` (any URL works).
-3. Click **Register application**.
-4. Tick **Enable Device Flow** and click **Update application**.
-5. Copy the **Client ID**.
-6. Open GitDesk, paste the Client ID, and tap **Sign in with GitHub**.
+**Easiest: token.** On the sign-in screen tap **Create token on GitHub**
+(the boxes `repo`, `workflow` and `read:user` are already ticked), tap
+**Generate token**, copy it, and paste it into GitDesk.
+
+**Or: browser sign-in** with your own OAuth App
+(Settings → Developer settings → OAuth Apps, tick **Enable Device Flow**),
+then paste its Client ID.
 
 ## Built with
 

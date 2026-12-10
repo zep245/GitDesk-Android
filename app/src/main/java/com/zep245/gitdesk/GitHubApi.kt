@@ -88,7 +88,7 @@ object GitHubApi {
     fun startDeviceFlow(clientId: String): DeviceCode {
         val j = postForm(
             "https://github.com/login/device/code",
-            mapOf("client_id" to clientId, "scope" to "repo read:user"),
+            mapOf("client_id" to clientId, "scope" to "repo workflow read:user"),
         )
         if (j.has("error")) throw IOException(friendly(j))
         return DeviceCode(

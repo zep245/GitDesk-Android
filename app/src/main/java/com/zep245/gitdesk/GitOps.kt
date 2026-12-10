@@ -2,8 +2,12 @@ package com.zep245.gitdesk
 
 import android.os.Environment
 import org.eclipse.jgit.api.Git
+import org.eclipse.jgit.api.MergeResult
+import org.eclipse.jgit.api.errors.CheckoutConflictException
+import org.eclipse.jgit.api.errors.StashApplyFailureException
 import org.eclipse.jgit.lib.BranchTrackingStatus
 import org.eclipse.jgit.lib.ProgressMonitor
+import org.eclipse.jgit.revwalk.RevCommit
 import org.eclipse.jgit.transport.RemoteRefUpdate
 import org.eclipse.jgit.transport.UsernamePasswordCredentialsProvider
 import java.io.File
@@ -16,6 +20,14 @@ data class RepoInfo(
     val ahead: Int,
     val behind: Int,
     val changes: List<FileChange>,
+)
+
+data class CommitInfo(
+    val id: String,
+    val summary: String,
+    val body: String,
+    val author: String,
+    val time: Long, // milliseconds
 )
 
 /** Turns JGit progress into short text like "Receiving objects 42%". */
@@ -68,10 +80,16 @@ object GitOps {
 
     private fun creds(p: Prefs) = UsernamePasswordCredentialsProvider(p.login ?: "git", p.token ?: "")
 
-    private fun setIdentity(git: Git, p: Prefs) {
+    /**
+     * Name/email for commits, and core.filemode=false.
+     * Phone storage has no "executable" flag, so without this every script
+     * file looks "modified" and pull can refuse to run.
+     */
+    private fun prepare(git: Git, p: Prefs) {
         val c = git.repository.config
         c.setString("user", null, "name", p.name ?: p.login ?: "GitDesk")
         c.setString("user", null, "email", p.email ?: "")
+        c.setBoolean("core", null, "filemode", false)
         c.save()
     }
 
@@ -83,14 +101,15 @@ object GitOps {
                 .setCredentialsProvider(creds(p))
                 .setProgressMonitor(progress)
                 .call()
-                .use { setIdentity(it, p) }
+                .use { prepare(it, p) }
         } catch (e: Exception) {
             dir.deleteRecursively()
             throw e
         }
     }
 
-    fun info(dir: File): RepoInfo = Git.open(dir).use { git ->
+    fun info(dir: File, p: Prefs): RepoInfo = Git.open(dir).use { git ->
+        prepare(git, p)
         val repo = git.repository
         val branch = repo.branch ?: "(none)"
         val tracking = try {
@@ -115,25 +134,58 @@ object GitOps {
         )
     }
 
+    fun history(dir: File, max: Int = 100): List<CommitInfo> = Git.open(dir).use { git ->
+        if (git.repository.resolve("HEAD") == null) return@use emptyList()
+        git.log().setMaxCount(max).call().map { c: RevCommit ->
+            val full = c.fullMessage.trim()
+            CommitInfo(
+                id = c.name.take(7),
+                summary = c.shortMessage,
+                body = full.substringAfter("\n", "").trim(),
+                author = c.authorIdent.name,
+                time = c.commitTime * 1000L,
+            )
+        }
+    }
+
     /** Commits only the files in [paths], like the checkboxes in GitHub Desktop. */
-    fun commit(dir: File, paths: List<String>, message: String, p: Prefs) = Git.open(dir).use { git ->
-        setIdentity(git, p)
-        // Start from a clean index so only the chosen files go in.
-        if (git.repository.resolve("HEAD") != null) git.reset().call()
-        for (path in paths) {
-            if (File(dir, path).exists()) {
-                git.add().addFilepattern(path).call()
-            } else {
-                git.rm().setCached(true).addFilepattern(path).call()
+    fun commit(dir: File, paths: List<String>, summary: String, description: String, p: Prefs) =
+        Git.open(dir).use { git ->
+            prepare(git, p)
+            // Start from a clean index so only the chosen files go in.
+            if (git.repository.resolve("HEAD") != null) git.reset().call()
+            for (path in paths) {
+                if (File(dir, path).exists()) {
+                    git.add().addFilepattern(path).call()
+                } else {
+                    git.rm().setCached(true).addFilepattern(path).call()
+                }
+            }
+            val message = if (description.isBlank()) summary else "$summary\n\n${description.trim()}"
+            val name = p.name ?: p.login ?: "GitDesk"
+            val email = p.email ?: ""
+            git.commit()
+                .setMessage(message)
+                .setAuthor(name, email)
+                .setCommitter(name, email)
+                .call()
+        }
+
+    /** Throws away local changes to one file (like "Discard changes" in GitHub Desktop). */
+    fun discard(dir: File, change: FileChange) = Git.open(dir).use { git ->
+        val hasHead = git.repository.resolve("HEAD") != null
+        when (change.kind) {
+            'A' -> {
+                if (hasHead) git.reset().addPath(change.path).call()
+                File(dir, change.path).delete()
+            }
+            else -> {
+                if (hasHead) {
+                    git.reset().addPath(change.path).call()
+                    git.checkout().addPath(change.path).call()
+                }
             }
         }
-        val name = p.name ?: p.login ?: "GitDesk"
-        val email = p.email ?: ""
-        git.commit()
-            .setMessage(message)
-            .setAuthor(name, email)
-            .setCommitter(name, email)
-            .call()
     }
 
     fun fetch(dir: File, p: Prefs, progress: ProgressMonitor): String = Git.open(dir).use { git ->
@@ -141,25 +193,61 @@ object GitOps {
         "Fetched from GitHub"
     }
 
+    /**
+     * Pull that also works when you have uncommitted changes:
+     * 1. put your changes aside (stash), 2. pull, 3. put your changes back.
+     */
     fun pull(dir: File, p: Prefs, progress: ProgressMonitor): String = Git.open(dir).use { git ->
-        setIdentity(git, p)
-        val r = git.pull()
-            .setRemote("origin")
-            .setCredentialsProvider(creds(p))
-            .setProgressMonitor(progress)
-            .call()
-        if (!r.isSuccessful) {
-            val conflicts = r.mergeResult?.conflicts?.keys
-            if (!conflicts.isNullOrEmpty()) {
-                throw IOException("Pull found conflicts in: ${conflicts.joinToString()}. Fix those files, then commit.")
+        prepare(git, p)
+        val dirty = !git.status().call().isClean
+        val stash = if (dirty) {
+            git.stashCreate().setIncludeUntracked(true).setWorkingDirectoryMessage("GitDesk: before pull").call()
+        } else null
+
+        val pullMessage = try {
+            val r = git.pull()
+                .setRemote("origin")
+                .setRebase(false)
+                .setCredentialsProvider(creds(p))
+                .setProgressMonitor(progress)
+                .call()
+            val m = r.mergeResult
+            when {
+                !r.isSuccessful && m?.mergeStatus == MergeResult.MergeStatus.CONFLICTING ->
+                    "Pulled, but these files have conflicts: ${m.conflicts?.keys?.joinToString() ?: ""}. " +
+                        "Open them, keep the right lines, remove the <<<<<<< ======= >>>>>>> marks, then commit."
+                !r.isSuccessful && m?.mergeStatus == MergeResult.MergeStatus.FAILED ->
+                    throw IOException("Pull stopped because of these files: ${m.failingPaths?.keys?.joinToString() ?: "unknown"}.")
+                !r.isSuccessful ->
+                    throw IOException("Pull failed: ${m?.mergeStatus ?: "unknown reason"}")
+                m?.mergeStatus == MergeResult.MergeStatus.ALREADY_UP_TO_DATE -> "Already up to date"
+                else -> "Pulled new commits from GitHub"
             }
-            throw IOException("Pull failed: ${r.mergeResult?.mergeStatus ?: "unknown reason"}")
+        } catch (e: Exception) {
+            // Pull failed: give the user's changes back before reporting the error.
+            if (stash != null) {
+                try {
+                    git.stashApply().setStashRef(stash.name).call()
+                    git.stashDrop().call()
+                } catch (_: Exception) {
+                }
+            }
+            if (e is CheckoutConflictException) {
+                throw IOException("Pull stopped: your changes to ${e.conflictingPaths.joinToString()} would be overwritten.")
+            }
+            throw e
         }
-        when (r.mergeResult?.mergeStatus?.toString()) {
-            "ALREADY_UP_TO_DATE" -> "Already up to date"
-            null -> "Pulled"
-            else -> "Pulled new commits from GitHub"
+
+        if (stash != null) {
+            try {
+                git.stashApply().setStashRef(stash.name).call()
+                git.stashDrop().call()
+            } catch (e: StashApplyFailureException) {
+                return@use "Pulled. Your own changes and GitHub's changes touch the same lines. " +
+                    "Files marked ! have conflicts: fix them, then commit. (A backup of your changes is kept in git stash.)"
+            }
         }
+        pullMessage
     }
 
     fun push(dir: File, p: Prefs, progress: ProgressMonitor): String = Git.open(dir).use { git ->
@@ -180,7 +268,7 @@ object GitOps {
                 RemoteRefUpdate.Status.REJECTED_NONFASTFORWARD,
                 RemoteRefUpdate.Status.REJECTED_REMOTE_CHANGED ->
                     problems += "GitHub has newer commits. Tap Pull first, then Push."
-                else -> problems += "${u.status} ${u.message ?: ""}".trim()
+                else -> problems += (u.message ?: u.status.toString())
             }
         }
         if (problems.isNotEmpty()) throw IOException(problems.joinToString("\n"))
@@ -200,6 +288,10 @@ fun friendlyError(e: Throwable): String {
     val text = chain.mapNotNull { it.message }.joinToString(" ")
     return when {
         chain.any { it is java.net.UnknownHostException } -> "No internet connection."
+        text.contains("workflow` scope", true) || text.contains("workflow' scope", true) ||
+            text.contains("workflow scope", true) ->
+            "This commit changes a GitHub Actions workflow file, and your sign-in has no \"workflow\" permission. " +
+                "Tap Sign out on the home screen, then sign in again."
         text.contains("not authorized", true) || text.contains("Authentication is required", true) ->
             "GitHub did not accept your sign-in. Sign out and sign in again."
         else -> chain.firstNotNullOfOrNull { it.message } ?: e.javaClass.simpleName
