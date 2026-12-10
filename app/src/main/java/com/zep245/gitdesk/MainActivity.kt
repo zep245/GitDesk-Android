@@ -9,7 +9,6 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.Settings
-import android.text.format.DateUtils
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.ManagedActivityResultLauncher
@@ -31,9 +30,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -65,6 +61,9 @@ sealed class Screen {
     object Home : Screen()
     object Clone : Screen()
     data class Repo(val dir: File) : Screen()
+    data class FileDiff(val dir: File, val path: String) : Screen()
+    data class Commit(val dir: File, val id: String) : Screen()
+    data class Hub(val dir: File, val newPr: Boolean) : Screen()
 }
 
 // GitHub-style colors
@@ -111,6 +110,8 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun App(prefs: Prefs) {
     var screen by remember { mutableStateOf<Screen>(if (prefs.token == null) Screen.Login else Screen.Home) }
+    // One draft per repository: commit text and ticks survive opening a diff.
+    val drafts = remember { mutableMapOf<String, RepoDraft>() }
     when (val s = screen) {
         Screen.Login -> LoginScreen(prefs) { screen = Screen.Home }
         Screen.Home -> HomeScreen(
@@ -125,7 +126,27 @@ fun App(prefs: Prefs) {
         }
         is Screen.Repo -> {
             BackHandler { screen = Screen.Home }
-            RepoScreen(prefs, s.dir, onBack = { screen = Screen.Home })
+            RepoScreen(
+                prefs,
+                s.dir,
+                draft = drafts.getOrPut(s.dir.absolutePath) { RepoDraft() },
+                onBack = { screen = Screen.Home },
+                onDiff = { screen = Screen.FileDiff(s.dir, it) },
+                onCommit = { screen = Screen.Commit(s.dir, it) },
+                onHub = { screen = Screen.Hub(s.dir, it) },
+            )
+        }
+        is Screen.FileDiff -> {
+            BackHandler { screen = Screen.Repo(s.dir) }
+            DiffScreen(s.dir, path = s.path, commitId = null, onBack = { screen = Screen.Repo(s.dir) })
+        }
+        is Screen.Commit -> {
+            BackHandler { screen = Screen.Repo(s.dir) }
+            DiffScreen(s.dir, path = null, commitId = s.id, onBack = { screen = Screen.Repo(s.dir) })
+        }
+        is Screen.Hub -> {
+            BackHandler { screen = Screen.Repo(s.dir) }
+            HubScreen(prefs, s.dir, startNewPr = s.newPr, onBack = { screen = Screen.Repo(s.dir) })
         }
     }
 }
@@ -549,355 +570,6 @@ fun CloneScreen(prefs: Prefs, onBack: () -> Unit, onCloned: (File) -> Unit) {
                                 },
                             ) { Text("Clone URL") }
                             Spacer(Modifier.height(24.dp))
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------- Repository
-
-@Composable
-fun KindBadge(kind: Char) {
-    val (label, color) = when (kind) {
-        'A' -> "+" to Color(0xFF3FB950)
-        'M' -> "•" to Color(0xFFD29922)
-        'D' -> "−" to Color(0xFFF85149)
-        else -> "!" to Color(0xFFA371F7)
-    }
-    Box(
-        Modifier.size(20.dp).border(1.5.dp, color, RoundedCornerShape(4.dp)),
-        contentAlignment = Alignment.Center,
-    ) { Text(label, color = color, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium) }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun RepoScreen(prefs: Prefs, dir: File, onBack: () -> Unit) {
-    val scope = rememberCoroutineScope()
-    var info by remember { mutableStateOf<RepoInfo?>(null) }
-    var history by remember { mutableStateOf<List<CommitInfo>>(emptyList()) }
-    var selected by remember { mutableStateOf(setOf<String>()) }
-    var summary by remember { mutableStateOf("") }
-    var description by remember { mutableStateOf("") }
-    var busy by remember { mutableStateOf<String?>(null) }
-    var status by remember { mutableStateOf<String?>(null) }
-    var isError by remember { mutableStateOf(false) }
-    var tab by remember { mutableIntStateOf(0) }
-    var menuOpen by remember { mutableStateOf(false) }
-    var toDiscard by remember { mutableStateOf<FileChange?>(null) }
-    var openCommit by remember { mutableStateOf<String?>(null) }
-
-    suspend fun reload() {
-        val (i, h) = withContext(Dispatchers.IO) { GitOps.info(dir, prefs) to GitOps.history(dir) }
-        val now = i.changes.map { it.path }.toSet()
-        val before = info?.changes?.map { it.path }?.toSet() ?: emptySet()
-        // Keep old choices; new changed files start ticked (like GitHub Desktop).
-        selected = (selected intersect now) + (now - before)
-        info = i
-        history = h
-    }
-
-    fun reloadSafe() {
-        scope.launch {
-            try {
-                reload()
-            } catch (e: Exception) {
-                status = friendlyError(e)
-                isError = true
-            }
-        }
-    }
-
-    fun run(label: String, action: suspend () -> String) {
-        if (busy != null) return
-        busy = label
-        status = null
-        scope.launch {
-            try {
-                status = action()
-                isError = false
-            } catch (e: Exception) {
-                status = friendlyError(e)
-                isError = true
-            } finally {
-                busy = null
-                try {
-                    reload()
-                } catch (_: Exception) {
-                }
-            }
-        }
-    }
-
-    fun fetch() = run("Fetching") {
-        withContext(Dispatchers.IO) { GitOps.fetch(dir, prefs, UiProgress { busy = "Fetching: $it" }) }
-    }
-    fun pull() = run("Pulling") {
-        withContext(Dispatchers.IO) { GitOps.pull(dir, prefs, UiProgress { busy = "Pulling: $it" }) }
-    }
-    fun push() = run("Pushing") {
-        withContext(Dispatchers.IO) { GitOps.push(dir, prefs, UiProgress { busy = "Pushing: $it" }) }
-    }
-
-    LifecycleResumeEffect(dir) {
-        reloadSafe()
-        onPauseOrDispose { }
-    }
-
-    val changes = info?.changes ?: emptyList()
-    val branch = info?.branch ?: "…"
-    val ahead = info?.ahead ?: 0
-    val behind = info?.behind ?: 0
-
-    toDiscard?.let { c ->
-        AlertDialog(
-            onDismissRequest = { toDiscard = null },
-            title = { Text("Discard changes?") },
-            text = { Text("Your changes to ${c.path} will be lost. This cannot be undone.") },
-            confirmButton = {
-                TextButton(onClick = {
-                    toDiscard = null
-                    run("Discarding") {
-                        withContext(Dispatchers.IO) { GitOps.discard(dir, c) }
-                        "Discarded changes to ${c.path}"
-                    }
-                }) { Text("Discard", color = MaterialTheme.colorScheme.error) }
-            },
-            dismissButton = { TextButton(onClick = { toDiscard = null }) { Text("Cancel") } },
-        )
-    }
-
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = {
-                    Column {
-                        Text(
-                            "Current repository",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Text(dir.name, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Bold)
-                    }
-                },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-                    }
-                },
-                actions = {
-                    IconButton(onClick = { reloadSafe() }) {
-                        Icon(Icons.Default.Refresh, contentDescription = "Refresh")
-                    }
-                    Box {
-                        IconButton(onClick = { menuOpen = true }) {
-                            Icon(Icons.Default.MoreVert, contentDescription = "More")
-                        }
-                        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                            DropdownMenuItem(text = { Text("Fetch origin") }, onClick = { menuOpen = false; fetch() })
-                            DropdownMenuItem(text = { Text("Pull origin") }, onClick = { menuOpen = false; pull() })
-                            DropdownMenuItem(text = { Text("Push origin") }, onClick = { menuOpen = false; push() })
-                        }
-                    }
-                },
-            )
-        },
-    ) { pad ->
-        Column(Modifier.padding(pad).imePadding().fillMaxSize()) {
-            // Toolbar like GitHub Desktop: current branch + one sync button
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .background(MaterialTheme.colorScheme.surfaceVariant)
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        "Current branch",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Text("⎇ $branch", fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-                val (label, action) = when {
-                    behind > 0 -> "Pull origin ↓$behind" to { pull() }
-                    ahead > 0 -> "Push origin ↑$ahead" to { push() }
-                    else -> "Fetch origin" to { fetch() }
-                }
-                Button(
-                    onClick = action,
-                    enabled = busy == null,
-                    shape = RoundedCornerShape(6.dp),
-                ) { Text(label) }
-            }
-            HorizontalDivider(color = MaterialTheme.colorScheme.outline)
-
-            busy?.let {
-                LinearProgressIndicator(Modifier.fillMaxWidth())
-                Text(it, Modifier.padding(horizontal = 16.dp, vertical = 4.dp), style = MaterialTheme.typography.bodySmall)
-            }
-            status?.let {
-                Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.Top,
-                ) {
-                    Text(
-                        it,
-                        color = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondary,
-                        style = MaterialTheme.typography.bodyMedium,
-                        modifier = Modifier.weight(1f),
-                    )
-                    IconButton(onClick = { status = null }, modifier = Modifier.size(24.dp)) {
-                        Icon(Icons.Default.Close, contentDescription = "Hide message", modifier = Modifier.size(16.dp))
-                    }
-                }
-            }
-
-            TabRow(selectedTabIndex = tab, containerColor = MaterialTheme.colorScheme.background) {
-                Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Changes (${changes.size})") })
-                Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("History") })
-            }
-
-            if (tab == 0) {
-                if (info != null && changes.isEmpty()) {
-                    Column(Modifier.weight(1f).padding(24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("No local changes", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                        Text(
-                            "Edit the files in ${dir.absolutePath} with any app, then come back here.",
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                } else {
-                    LazyColumn(Modifier.weight(1f)) {
-                        if (changes.isNotEmpty()) {
-                            item {
-                                val allPaths = changes.map { it.path }.toSet()
-                                val allOn = selected.containsAll(allPaths)
-                                Row(
-                                    Modifier.fillMaxWidth()
-                                        .clickable { selected = if (allOn) emptySet() else allPaths }
-                                        .padding(horizontal = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Checkbox(checked = allOn, onCheckedChange = { selected = if (it) allPaths else emptySet() })
-                                    Text("${changes.size} changed file(s)", fontWeight = FontWeight.Bold)
-                                }
-                                HorizontalDivider(color = MaterialTheme.colorScheme.outline)
-                            }
-                        }
-                        items(changes, key = { it.path }) { c ->
-                            val on = c.path in selected
-                            fun toggle() {
-                                selected = if (on) selected - c.path else selected + c.path
-                            }
-                            Row(
-                                Modifier.fillMaxWidth().clickable { toggle() }.padding(start = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Checkbox(checked = on, onCheckedChange = { toggle() })
-                                Text(
-                                    c.path,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                KindBadge(c.kind)
-                                IconButton(onClick = { toDiscard = c }) {
-                                    Icon(
-                                        Icons.Default.Close,
-                                        contentDescription = "Discard changes",
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(18.dp),
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Commit box (Summary + Description), like GitHub Desktop
-                HorizontalDivider(color = MaterialTheme.colorScheme.outline)
-                Column(
-                    Modifier
-                        .fillMaxWidth()
-                        .background(MaterialTheme.colorScheme.surfaceVariant)
-                        .padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    OutlinedTextField(
-                        value = summary,
-                        onValueChange = { summary = it.replace("\n", " ") },
-                        placeholder = { Text("Summary (required)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = description,
-                        onValueChange = { description = it },
-                        placeholder = { Text("Description") },
-                        minLines = 2,
-                        maxLines = 5,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Button(
-                        enabled = busy == null && summary.isNotBlank() && selected.isNotEmpty(),
-                        onClick = {
-                            val files = selected.toList()
-                            val s = summary.trim()
-                            val d = description.trim()
-                            run("Committing") {
-                                withContext(Dispatchers.IO) { GitOps.commit(dir, files, s, d, prefs) }
-                                summary = ""
-                                description = ""
-                                "Committed ${files.size} file(s) to $branch. Tap Push origin to send it to GitHub."
-                            }
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary),
-                        shape = RoundedCornerShape(6.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text(
-                            if (selected.isEmpty()) "Commit to $branch"
-                            else "Commit ${selected.size} file(s) to $branch"
-                        )
-                    }
-                }
-            } else {
-                if (history.isEmpty()) {
-                    Text("No commits yet.", Modifier.padding(24.dp))
-                } else {
-                    LazyColumn(Modifier.weight(1f)) {
-                        items(history) { h ->
-                            val open = openCommit == h.id
-                            Column(
-                                Modifier
-                                    .fillMaxWidth()
-                                    .clickable { openCommit = if (open) null else h.id }
-                                    .padding(horizontal = 16.dp, vertical = 10.dp),
-                            ) {
-                                Text(
-                                    h.summary,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = if (open) 10 else 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    "${h.author} · ${DateUtils.getRelativeTimeSpanString(h.time)} · ${h.id}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                                if (open && h.body.isNotBlank()) {
-                                    Spacer(Modifier.height(6.dp))
-                                    Text(h.body, style = MaterialTheme.typography.bodyMedium)
-                                }
-                            }
-                            HorizontalDivider(color = MaterialTheme.colorScheme.outline)
                         }
                     }
                 }

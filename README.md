@@ -8,9 +8,12 @@ GitDesk can:
 - Clone your repositories (pick from a list or paste a URL)
 - Show changed files with checkboxes
 - Commit the files you choose, with a summary and a description
-- Discard changes to a file
+- See what changed in a file or a commit (red/green diff)
+- Discard changes to a file, undo the last commit
 - See the commit history
 - Fetch, Pull and Push (Pull keeps your uncommitted changes safe)
+- Branches: create, switch, merge, delete
+- Pull requests and issues: list them and create new ones
 
 Repositories are saved in the `GitDesk` folder on your phone (for example
 `/storage/emulated/0/GitDesk`), so you can edit the files with any editor app.
