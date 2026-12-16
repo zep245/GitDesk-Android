@@ -34,6 +34,12 @@ New builds install over the old one.
 (Settings → Developer settings → OAuth Apps, tick **Enable Device Flow**),
 then paste its Client ID.
 
+## Linux version
+
+The `linux/` folder has GitDesk for Linux desktops: AppImages for
+x86_64 and ARM64 that run on Ubuntu, Fedora, Arch and other distros.
+See [linux/README.md](linux/README.md).
+
 ## Built with
 
 Kotlin, Jetpack Compose, and [JGit](https://www.eclipse.org/jgit/).

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=GitDesk
+Comment=GitHub Desktop-style Git client
+Exec=GitDesk
+Icon=gitdesk
+Categories=Development;RevisionControl;
+Terminal=false
