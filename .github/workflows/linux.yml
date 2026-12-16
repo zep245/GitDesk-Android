@@ -1,0 +1,80 @@
+name: Build Linux AppImages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'linux/**'
+      - '.github/workflows/linux.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Prepare icon
+        run: |
+          mkdir -p linux/src/main/resources
+          python3 linux/packaging/make-icon.py linux/src/main/resources/gitdesk.png
+
+      - name: Build app (x86_64 and ARM64)
+        run: |
+          gradle -p linux fatJar -Parch=x64 --no-daemon --stacktrace 2>&1 | tee build.log
+          gradle -p linux fatJar -Parch=arm64 --no-daemon --stacktrace 2>&1 | tee -a build.log
+          ls -la linux/build/libs
+
+      - name: Get appimagetool
+        run: |
+          wget -q https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage -O appimagetool
+          chmod +x appimagetool
+          wget -q https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64
+          wget -q https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-aarch64
+
+      - name: Make AppImages
+        run: |
+          bash linux/packaging/make-appimage.sh x64 x86_64 runtime-x86_64 2>&1 | tee -a build.log
+          bash linux/packaging/make-appimage.sh arm64 aarch64 runtime-aarch64 2>&1 | tee -a build.log
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GitDesk-Linux-AppImages
+          path: GitDesk-*.AppImage
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "linux-${{ github.run_number }}" GitDesk-x86_64.AppImage GitDesk-aarch64.AppImage \
+            --title "GitDesk for Linux, build ${{ github.run_number }}" \
+            --notes "GitDesk-x86_64.AppImage: normal PCs (Intel/AMD). GitDesk-aarch64.AppImage: ARM64 computers. Works on Ubuntu, Fedora, Arch and other distros: chmod +x the file, then run it." \
+            --latest=false
+
+      - name: Save build log on failure
+        if: failure()
+        run: |
+          mkdir -p /tmp/logs
+          if [ -f build.log ]; then
+            grep -nE "^e: |error:|FAILURE|What went wrong|Caused by" build.log | head -200 > /tmp/logs/errors.txt || true
+            tail -c 60000 build.log > /tmp/logs/build-tail.log
+          else
+            echo "no build.log" > /tmp/logs/errors.txt
+          fi
+          cd /tmp/logs
+          git init -q -b build-logs-linux
+          git add .
+          git -c user.name=github-actions -c user.email=actions@users.noreply.github.com commit -qm "Linux build log for run ${{ github.run_number }}"
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" build-logs-linux
